@@ -5,7 +5,9 @@
 
 /** Accumulated per-turn streaming state the reducer folds frames into. */
 export interface TurnStreamState {
-  /** Content deltas concatenated so far this turn (`chunk` frames). */
+  /** Content deltas concatenated so far this turn (`chunk` frames), with the
+   *  whitespace models emit around a tool call removed at the seam. This is
+   *  the text the live bubble renders, so it must never be blank-only. */
   pendingContent: string;
   /** Reasoning deltas concatenated so far this turn (`thinking` frames). */
   pendingThinking: string;
@@ -13,6 +15,11 @@ export interface TurnStreamState {
   capturedThinking: string;
   /** Whether a real `tool_call` (with a name) arrived this turn. */
   hadToolCall: boolean;
+  /** True at the start of the turn and of each segment that follows a tool
+   *  call. Leading whitespace is dropped until visible text arrives, so the
+   *  model's separator cannot surface as blank lines once the next segment
+   *  lands. */
+  atSegmentStart: boolean;
 }
 
 /** Fresh per-turn state. Returned after every completion so the next turn
@@ -23,6 +30,7 @@ export function initialTurnStreamState(): TurnStreamState {
     pendingThinking: '',
     capturedThinking: '',
     hadToolCall: false,
+    atSegmentStart: true,
   };
 }
 
@@ -108,11 +116,25 @@ export function reduceTurnFrame(
         state: { ...state, pendingThinking: state.pendingThinking + (frame.content ?? '') },
         completion: null,
       };
-    case 'chunk':
+    case 'chunk': {
+      let delta = frame.content ?? '';
+      if (state.atSegmentStart) {
+        // A model opens a post-tool segment with the same "\n\n" it left
+        // before the call. Drop it and put the segments on consecutive lines,
+        // so the gap cannot appear in a batch when the next text lands.
+        delta = delta.replace(/^\s+/, '');
+        if (delta && state.pendingContent) delta = `\n${delta}`;
+      }
       return {
-        state: { ...state, pendingContent: state.pendingContent + (frame.content ?? '') },
+        state: {
+          ...state,
+          pendingContent: state.pendingContent + delta,
+          // Keep waiting for visible text while this delta was whitespace only.
+          atSegmentStart: state.atSegmentStart && delta === '',
+        },
         completion: null,
       };
+    }
     case 'chunk_reset':
       // Snapshot thinking, then clear the live display buffers. The server
       // signals the authoritative done message follows.
@@ -122,12 +144,25 @@ export function reduceTurnFrame(
           capturedThinking: state.pendingThinking,
           pendingContent: '',
           pendingThinking: '',
+          atSegmentStart: true,
         },
         completion: null,
       };
     case 'tool_call':
+      // A nameless frame is observability telemetry, not a segment boundary
+      // (same guard as the handler's `if (!msg.name) break`).
       if (!frame.hasName) return { state, completion: null };
-      return { state: { ...state, hadToolCall: true }, completion: null };
+      return {
+        state: {
+          ...state,
+          // The call closes the current text segment. Whitespace after it
+          // belongs to the next segment, so trim this side of the seam now.
+          pendingContent: state.pendingContent.replace(/\s+$/, ''),
+          hadToolCall: true,
+          atSegmentStart: true,
+        },
+        completion: null,
+      };
     case 'done':
     case 'message': {
       const completion = classifyCompletion(state, frame);

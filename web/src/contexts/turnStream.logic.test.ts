@@ -9,7 +9,14 @@ import {
   visibleStreamText,
   type CompletionOutcome,
   type TurnStreamFrame,
+  type TurnStreamState,
 } from './turnStream.logic.ts';
+
+/** A state with the given fields overridden, so classification tests do not
+ *  have to restate every accumulated counter. */
+function turnState(overrides: Partial<TurnStreamState> = {}): TurnStreamState {
+  return { ...initialTurnStreamState(), ...overrides };
+}
 
 /** Fold a whole frame sequence, collecting every completion the turns emit.
  *  Returns the final state so tests can assert cross-turn reset invariants. */
@@ -106,6 +113,49 @@ test('visibleStreamText drops whitespace-only and edge whitespace', () => {
   assert.equal(visibleStreamText('Title\n\nBody'), 'Title\n\nBody');
 });
 
+// ── Whitespace between tool-call segments is dropped at the seam ────────────
+// Trimming only the edges leaves the model's separator internal once the next
+// segment lands, so it surfaces as a batch of blank lines in the live bubble.
+
+test('a tool call joins the next segment on the following line', () => {
+  const { state } = runFrames([
+    { type: 'chunk', content: 'Checking the registry.  ' },
+    { type: 'tool_call', hasName: true },
+    { type: 'chunk', content: '\n\nLatest is 1.2.3.' },
+  ]);
+  assert.equal(state.pendingContent, 'Checking the registry.\nLatest is 1.2.3.');
+});
+
+test('whitespace-only deltas around a tool call leave no text', () => {
+  const { state } = runFrames([
+    { type: 'chunk', content: '\n\n' },
+    { type: 'tool_call', hasName: true },
+    { type: 'chunk', content: '\n\n' },
+    { type: 'chunk', content: '  \n' },
+  ]);
+  assert.equal(state.pendingContent, '');
+});
+
+test('leading whitespace before the first visible text is dropped', () => {
+  const { state } = runFrames([{ type: 'chunk', content: '\n\nHello' }]);
+  assert.equal(state.pendingContent, 'Hello');
+});
+
+test('blank lines inside a segment are preserved', () => {
+  const { state } = runFrames([{ type: 'chunk', content: 'Title\n\nBody' }]);
+  assert.equal(state.pendingContent, 'Title\n\nBody');
+});
+
+test('a nameless telemetry frame does not split the text segment', () => {
+  const { state } = runFrames([
+    { type: 'chunk', content: 'One' },
+    { type: 'tool_call', hasName: false },
+    { type: 'chunk', content: ' two' },
+  ]);
+  assert.equal(state.pendingContent, 'One two');
+  assert.equal(state.atSegmentStart, false);
+});
+
 // ── A nameless telemetry tool_call must not flip hadToolCall ────────────────
 
 test('nameless tool_call frame does not count as a tool call', () => {
@@ -191,7 +241,7 @@ test('classifyCompletion falls back to frame content then pending stream', () =>
   // full_response present wins.
   assert.deepEqual(
     classifyCompletion(
-      { pendingContent: 'streamed', pendingThinking: '', capturedThinking: '', hadToolCall: false },
+      turnState({ pendingContent: 'streamed' }),
       { full_response: 'authoritative' },
     ),
     { kind: 'commit', content: 'authoritative', thinking: undefined },
@@ -199,7 +249,7 @@ test('classifyCompletion falls back to frame content then pending stream', () =>
   // no full_response → frame content.
   assert.deepEqual(
     classifyCompletion(
-      { pendingContent: 'streamed', pendingThinking: '', capturedThinking: '', hadToolCall: false },
+      turnState({ pendingContent: 'streamed' }),
       { content: 'frame body' },
     ),
     { kind: 'commit', content: 'frame body', thinking: undefined },
@@ -207,7 +257,7 @@ test('classifyCompletion falls back to frame content then pending stream', () =>
   // neither → the live-streamed pending content.
   assert.deepEqual(
     classifyCompletion(
-      { pendingContent: 'streamed', pendingThinking: '', capturedThinking: '', hadToolCall: false },
+      turnState({ pendingContent: 'streamed' }),
       {},
     ),
     { kind: 'commit', content: 'streamed', thinking: undefined },
@@ -217,7 +267,7 @@ test('classifyCompletion falls back to frame content then pending stream', () =>
 test('captured thinking takes precedence over pending thinking', () => {
   assert.deepEqual(
     classifyCompletion(
-      { pendingContent: '', pendingThinking: 'pending', capturedThinking: 'captured', hadToolCall: false },
+      turnState({ pendingThinking: 'pending', capturedThinking: 'captured' }),
       { full_response: '' },
     ),
     { kind: 'commit', content: '', thinking: 'captured' },
