@@ -35,7 +35,7 @@ import {
 import { primeModelProviderCatalog, modelProviderDisplayName } from '@/lib/modelProviders';
 import { resolveAvailableModels } from './modelPicker.logic';
 import type { ToolCallInfo } from '@/components/ToolCallCard';
-import { resolveToolResultIndex } from '@/lib/toolCardMatch';
+import { isDuplicateToolCard, resolveToolResultIndex } from '@/lib/toolCardMatch';
 import {
   errorEndsTurn,
   initialTurnStreamState,
@@ -894,7 +894,7 @@ export function AgentProvider({
       }
 
       case 'tool_call': {
-        const { state } = foldTurnStream({
+        foldTurnStream({
           type: 'tool_call',
           hasName: Boolean(msg.name),
         });
@@ -913,14 +913,10 @@ export function AgentProvider({
         localMessageMutationVersionRef.current += 1;
         setMessages((prev) => {
           const argsKey = JSON.stringify(toolArgs ?? {});
-          if (state.pendingContent) {
-            const isDuplicate = prev.some(
-              (m) => m.toolCall
-                && m.toolCall.output === undefined
-                && m.toolCall.name === toolName
-                && JSON.stringify(m.toolCall.args ?? {}) === argsKey,
-            );
-            if (isDuplicate) return prev;
+          // A re-sent frame repeats the gateway id; distinct calls keep
+          // distinct ids even when their arguments match.
+          if (isDuplicateToolCard(prev, { id: msg.id, name: toolName, args: toolArgs })) {
+            return prev;
           }
 
           return [

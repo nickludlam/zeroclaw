@@ -3262,3 +3262,49 @@ test('whitespace streamed around a tool call never renders as blank lines', asyn
   assert.deepEqual(streamedParagraphs(), ['Latest is 1.2.3.']);
   await unmount(mounted.renderer);
 });
+
+// Tool cards are identified by the gateway `tool_call_id`. A provider that
+// re-sends a call repeats that id; two calls with identical arguments but
+// different ids are two calls and must both keep a card, or their results
+// land on the wrong one. Legacy frames carry no id and fall back to name +
+// arguments.
+test('a retried tool_call opens one card and distinct calls stay distinct', async () => {
+  const runtime = new FakeSessionRuntime();
+  const mounted = await mountChat(runtime, true);
+  await openSocket(runtime, 0);
+  await settle();
+
+  const cards = () => mounted.context().messages.filter((message) => message.toolCall);
+  const call = (frame: { id?: string; name: string; args: unknown }) => {
+    runtime.sockets[0]!.emitMessage({ type: 'tool_call', ...frame } as WsMessage);
+  };
+
+  await act(async () => {
+    call({ id: 'call-1', name: 'web_search', args: { query: 'x' } });
+  });
+  assert.equal(cards().length, 1);
+
+  // The same id again is the same in-flight call.
+  await act(async () => {
+    call({ id: 'call-1', name: 'web_search', args: { query: 'x' } });
+  });
+  assert.equal(cards().length, 1);
+
+  // Identical arguments under a different id are a second call.
+  await act(async () => {
+    call({ id: 'call-2', name: 'web_search', args: { query: 'x' } });
+  });
+  assert.equal(cards().length, 2);
+
+  // Id-less frames use name + arguments as their identity.
+  await act(async () => {
+    call({ name: 'shell', args: { command: 'ls' } });
+  });
+  assert.equal(cards().length, 3);
+  await act(async () => {
+    call({ name: 'shell', args: { command: 'ls' } });
+  });
+  assert.equal(cards().length, 3);
+
+  await unmount(mounted.renderer);
+});

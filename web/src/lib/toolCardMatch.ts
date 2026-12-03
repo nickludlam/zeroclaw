@@ -1,5 +1,27 @@
 interface ToolCardLike {
-  toolCall?: { output?: string; id?: string };
+  toolCall?: { output?: string; id?: string; name?: string; args?: unknown };
+}
+
+/** Whether an incoming `tool_call` frame opens a card that already exists.
+ *
+ * A retried frame repeats the gateway `tool_call_id`, so that id is the
+ * identity: the same id twice is one call, and two calls with identical
+ * arguments but different ids are two calls. Frames without an id
+ * (legacy/non-gateway paths) fall back to name + arguments, the only identity
+ * they carry. A resolved card does not suppress a later call: only an
+ * in-flight call can be re-sent. */
+export function isDuplicateToolCard<T extends ToolCardLike>(
+  messages: readonly T[],
+  incoming: { id?: string; name: string; args: unknown },
+): boolean {
+  const argsKey = JSON.stringify(incoming.args ?? {});
+  return messages.some((message) => {
+    const card = message.toolCall;
+    if (!card || card.output !== undefined) return false;
+    if (incoming.id) return card.id === incoming.id;
+    return card.name === incoming.name
+      && JSON.stringify(card.args ?? {}) === argsKey;
+  });
 }
 
 /** Resolve which pending tool card a `tool_result` frame belongs to.
