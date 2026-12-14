@@ -1399,9 +1399,9 @@ Examples:
     #[command(long_about = "\
 Configure and manage scheduled tasks.
 
-Schedule recurring, one-shot, or interval-based tasks using cron \
+Schedule recurring, one-shot, interval-based, or process-startup tasks using cron \
 expressions, RFC3339 timestamps with explicit Z or offsets, durations, \
-or fixed intervals.
+fixed intervals, or @reboot. Config reloads do not retrigger @reboot jobs.
 
 Cron expressions use the standard 5-field format: \
 'min hour day month weekday'. When --tz is omitted, cron schedules use \
@@ -1413,6 +1413,7 @@ Examples:
   zeroclaw cron add '0 9 * * 1-5' 'Good morning' --agent sentinel --prompt --tz America/New_York
   zeroclaw cron add '*/30 * * * *' 'Check system health' --agent sentinel --prompt
   zeroclaw cron add '*/5 * * * *' 'echo ok' --agent sentinel
+  zeroclaw cron add '@reboot' 'Run startup checks' --agent sentinel --prompt
   zeroclaw cron add-at 2099-01-15T14:00:00Z 'Send reminder' --agent sentinel --prompt
   zeroclaw cron add-every 60000 'Ping heartbeat' --agent sentinel --prompt
   zeroclaw cron once 30m 'Run backup in 30 minutes' --agent sentinel --prompt
@@ -11374,7 +11375,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     let sop_a = sop_audit.clone();
                     let sop_ds = sop_driver_sink.clone();
                     let plugin_webhooks = channel_plugin_webhooks.clone();
-                    move |authority, cancel| {
+                    move |authority, cancel, readiness| {
                         let canvas_store = canvas_store_for_channels.clone();
                         let sop_engine = sop_e.clone();
                         let sop_audit = sop_a.clone();
@@ -11390,6 +11391,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                     sop_audit,
                                     plugin_webhooks,
                                     sop_driver_sink,
+                                    readiness,
                                 ),
                             )
                             .await

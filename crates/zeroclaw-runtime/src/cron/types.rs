@@ -110,6 +110,7 @@ pub enum Schedule {
     Every {
         every_ms: u64,
     },
+    Reboot,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -257,6 +258,7 @@ impl ::zeroclaw_api::attribution::Attributable for CronJob {
             Schedule::Cron { .. } => ::zeroclaw_api::attribution::CronKind::Cron,
             Schedule::At { .. } => ::zeroclaw_api::attribution::CronKind::At,
             Schedule::Every { .. } => ::zeroclaw_api::attribution::CronKind::Interval,
+            Schedule::Reboot => ::zeroclaw_api::attribution::CronKind::Reboot,
         };
         ::zeroclaw_api::attribution::Role::Cron(kind)
     }
@@ -293,6 +295,14 @@ mod tests {
             Schedule::Cron { tz, .. } => assert_eq!(tz.as_deref(), Some("Asia/Shanghai")),
             _ => panic!("expected Cron variant"),
         }
+    }
+
+    #[test]
+    fn deserialize_reboot_schedule() {
+        let val = serde_json::json!({"kind": "reboot"});
+        let sched = deserialize_maybe_stringified::<Schedule>(&val).unwrap();
+        assert_eq!(sched, Schedule::Reboot);
+        assert_eq!(serde_json::to_value(sched).unwrap(), val);
     }
 
     #[test]

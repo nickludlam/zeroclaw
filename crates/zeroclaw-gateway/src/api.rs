@@ -299,7 +299,8 @@ fn cron_schedule_from_api(
     expr: String,
     tz: Option<String>,
 ) -> Result<zeroclaw_runtime::cron::Schedule, (StatusCode, Json<serde_json::Value>)> {
-    let schedule = zeroclaw_runtime::cron::Schedule::Cron { expr, tz };
+    let schedule = zeroclaw_runtime::cron::schedule_from_expression(expr, tz)
+        .map_err(|e| bad_request(format!("Invalid cron schedule: {e}")))?;
     zeroclaw_runtime::cron::validate_schedule(&schedule, chrono::Utc::now())
         .map_err(|e| bad_request(format!("Invalid cron schedule: {e}")))?;
     Ok(schedule)
@@ -908,6 +909,7 @@ pub async fn handle_api_cron_patch(
             }
         };
         let tz = match timezone_patch {
+            CronTimezonePatch::Preserve if expr.trim().eq_ignore_ascii_case("@reboot") => None,
             CronTimezonePatch::Preserve => existing_tz,
             CronTimezonePatch::Set(tz) => Some(tz),
             CronTimezonePatch::Clear => None,

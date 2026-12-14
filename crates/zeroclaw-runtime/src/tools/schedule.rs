@@ -64,6 +64,7 @@ impl Tool for ScheduleTool {
 
     fn description(&self) -> &str {
         "Manage scheduled shell-only tasks. Actions: create/add/once/list/get/cancel/remove/pause/resume. \
+         Accepts cron expressions and '@reboot' for one run per ZeroClaw process launch. \
          WARNING: This tool creates shell jobs whose output is only logged, NOT delivered to any channel. \
          To send a scheduled message to Discord/Telegram/Slack/Matrix, use the cron_add tool with job_type='agent' \
          and a delivery config like {\"mode\":\"announce\",\"channel\":\"discord\",\"to\":\"<channel_id>\"}."
@@ -80,7 +81,7 @@ impl Tool for ScheduleTool {
                 },
                 "expression": {
                     "type": "string",
-                    "description": "Cron expression for recurring tasks (e.g. '*/5 * * * *')."
+                    "description": "Cron expression for recurring tasks (e.g. '*/5 * * * *'), or '@reboot' for one run per ZeroClaw process launch. Config reloads do not retrigger it."
                 },
                 "delay": {
                     "type": "string",
@@ -294,7 +295,7 @@ impl ScheduleTool {
                 "- {} | {} | next={} | last={} ({}){} | cmd: {}",
                 job.id,
                 job.expression,
-                job.next_run.to_rfc3339(),
+                cron::schedule_next_run_display(&job.schedule, job.next_run),
                 last_run,
                 last_status,
                 flags,
@@ -316,7 +317,7 @@ impl ScheduleTool {
                     "id": job.id,
                     "expression": job.expression,
                     "command": job.command,
-                    "next_run": job.next_run.to_rfc3339(),
+                    "next_run": cron::schedule_next_run_display(&job.schedule, job.next_run),
                     "last_run": job.last_run.map(|value| value.to_rfc3339()),
                     "last_status": job.last_status,
                     "enabled": job.enabled,
@@ -415,16 +416,23 @@ impl ScheduleTool {
         // All job creation routes through validated cron helpers, which enforce
         // the full security policy (allowlist + risk gate) before persistence.
         if let Some(value) = expression {
+            let schedule = match cron::schedule_from_expression(value.to_string(), None) {
+                Ok(schedule) => schedule,
+                Err(error) => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(error.to_string()),
+                    });
+                }
+            };
             let job = match cron::add_shell_job_with_runtime(
                 &self.config,
                 self.runtime.as_ref(),
                 &self.security,
                 &self.agent_alias,
                 None,
-                cron::Schedule::Cron {
-                    expr: value.to_string(),
-                    tz: None,
-                },
+                schedule,
                 command,
                 None,
                 approved,
@@ -444,7 +452,7 @@ impl ScheduleTool {
                     "Created recurring job {} (expr: {}, next: {}, cmd: {})",
                     job.id,
                     job.expression,
-                    job.next_run.to_rfc3339(),
+                    cron::schedule_next_run_display(&job.schedule, job.next_run),
                     job.command
                 )
                 .into(),
@@ -699,6 +707,40 @@ mod tests {
             .await
             .unwrap();
         assert!(resume.success);
+    }
+
+    #[tokio::test]
+    async fn reboot_expression_creates_process_startup_job_and_displays_it() {
+        let (_tmp, config, security) = test_setup().await;
+        let tool = ScheduleTool::new(security, config.clone(), TEST_AGENT);
+
+        let create = tool
+            .execute(json!({
+                "action": "create",
+                "expression": "@reboot",
+                "command": "echo boot"
+            }))
+            .await
+            .unwrap();
+        assert!(create.success, "{:?}", create.error);
+        assert!(create.output.contains("next: @reboot"));
+        let id = create.output.split_whitespace().nth(3).unwrap();
+
+        let jobs = cron::list_jobs(&config).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].schedule, cron::Schedule::Reboot);
+
+        let list = tool.execute(json!({"action": "list"})).await.unwrap();
+        assert!(list.success);
+        assert!(list.output.contains("next=@reboot"));
+
+        let get = tool
+            .execute(json!({"action": "get", "id": id}))
+            .await
+            .unwrap();
+        assert!(get.success);
+        let detail: serde_json::Value = serde_json::from_str(&get.output).unwrap();
+        assert_eq!(detail["next_run"], "@reboot");
     }
 
     const TEST_AGENT: &str = "test-agent";

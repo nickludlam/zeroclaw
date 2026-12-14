@@ -27,7 +27,15 @@ pub(crate) fn notify_patch_writer_wait_for_test(sender: std::sync::mpsc::Sender<
 }
 const TRUNCATED_OUTPUT_MARKER: &str = "\n...[truncated]";
 
+/// Extract the JSON schedule kind without letting one malformed `schedule`
+/// value abort the whole query. Rows with an invalid or empty schedule still
+/// reach `decode_schedule`, which skips them individually as before.
+const SCHEDULE_KIND_SQL: &str =
+    "CASE WHEN json_valid(schedule) THEN json_extract(schedule, '$.kind') ELSE NULL END";
+
 static CRON_PROCESS_LOCK_OWNER: OnceLock<String> = OnceLock::new();
+static REBOOT_PROCESS_STARTUPS: LazyLock<Mutex<HashSet<std::path::PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 // A process-owned token is only safe to preserve during startup recovery while
 // its manual-run guard is still alive. The database cannot represent that
@@ -625,14 +633,16 @@ pub fn due_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
         // Fetch all eligible rows without a SQL LIMIT: orphan filtering
         // happens in Rust, and max_tasks is applied after filtering so
         // that stale declarative rows cannot consume the live quota.
-        let mut stmt = conn.prepare(
+        let sql = format!(
             "SELECT id, expression, command, schedule, job_type, prompt, name, session_target, model,
                      enabled, delivery, delete_after_run, created_at, next_run, last_run, last_status, last_output,
                      allowed_tools, source, uses_memory, agent_alias, shell_output_format
              FROM cron_jobs
              WHERE enabled = 1 AND next_run <= ?1 AND locked_at IS NULL
-             ORDER BY next_run ASC",
-        )?;
+               AND COALESCE({SCHEDULE_KIND_SQL}, 'cron') <> 'reboot'
+             ORDER BY next_run ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
 
         let rows = stmt.query_map(params![now.to_rfc3339()], map_cron_job_row)?;
 
@@ -706,14 +716,16 @@ pub fn due_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
 /// polling and every execution path refuses an unowned row.
 pub fn all_overdue_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
     let Some(jobs) = with_read_connection(config, |conn| {
-        let mut stmt = conn.prepare(
+        let sql = format!(
             "SELECT id, expression, command, schedule, job_type, prompt, name, session_target, model,
                      enabled, delivery, delete_after_run, created_at, next_run, last_run, last_status, last_output,
                      allowed_tools, source, uses_memory, agent_alias, shell_output_format
              FROM cron_jobs
              WHERE enabled = 1 AND next_run <= ?1 AND locked_at IS NULL
-             ORDER BY next_run ASC",
-        )?;
+               AND COALESCE({SCHEDULE_KIND_SQL}, 'cron') <> 'reboot'
+             ORDER BY next_run ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
 
         let rows = stmt.query_map(params![now.to_rfc3339()], map_cron_job_row)?;
 
@@ -753,6 +765,83 @@ pub fn all_overdue_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJ
     };
 
     Ok(jobs)
+}
+
+/// Select reboot jobs for initial process dispatch (`process_id = None`) or for
+/// recovery of jobs claimed by this process before a scheduler restart.
+pub fn reboot_jobs(config: &Config, process_id: Option<&str>) -> Result<Vec<CronJob>> {
+    let Some(jobs) = with_read_connection(config, |conn| {
+        let sql = format!(
+            "SELECT id, expression, command, schedule, job_type, prompt, name, session_target, model,
+                     enabled, delivery, delete_after_run, created_at, next_run, last_run, last_status, last_output,
+                     allowed_tools, source, uses_memory, agent_alias, shell_output_format
+             FROM cron_jobs
+             WHERE enabled = 1 AND {SCHEDULE_KIND_SQL} = 'reboot'
+               AND ((?1 IS NULL AND locked_at IS NULL)
+                    OR (?1 IS NOT NULL AND locked_at IS NOT NULL AND lock_token IS NULL
+                        AND reboot_process_id = ?1))
+             ORDER BY next_run ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+
+        let rows = stmt.query_map(params![process_id], map_cron_job_row)?;
+        let mut jobs = Vec::new();
+        for row in rows {
+            match row {
+                Ok(mut job) => {
+                    if job.source == "declarative" && !is_valid_declarative_owner(config, &job.id) {
+                        continue;
+                    }
+                    if resolve_owning_agent(config, &job).is_none() {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(ownership_refusal_attrs(config, &job)),
+                            NO_OWNER_MESSAGE
+                        );
+                        continue;
+                    }
+                    resolve_declarative_shell_output_format(config, &mut job);
+                    jobs.push(job);
+                }
+                Err(e) => ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(serde_json::json!({"error": format!("{}", e)})),
+                    "Skipping reboot cron job with unparseable row data"
+                ),
+            }
+        }
+        Ok(jobs)
+    })?
+    else {
+        return Ok(Vec::new());
+    };
+
+    Ok(jobs)
+}
+
+pub fn claim_reboot_job(
+    config: &Config,
+    job_id: &str,
+    process_id: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    with_initialized_connection(config, |conn| {
+        let sql = format!(
+            "UPDATE cron_jobs
+             SET locked_at = ?1, lock_token = NULL, reboot_process_id = ?2
+             WHERE id = ?3 AND enabled = 1 AND locked_at IS NULL
+               AND {SCHEDULE_KIND_SQL} = 'reboot'"
+        );
+        let claimed = conn.execute(&sql, params![now.to_rfc3339(), process_id, job_id])?;
+        Ok(claimed == 1)
+    })
 }
 
 pub fn update_job(config: &Config, job_id: &str, patch: CronJobPatch) -> Result<CronJob> {
@@ -1777,6 +1866,9 @@ fn decode_schedule(schedule_raw: Option<&str>, expression: &str) -> Result<Sched
     if expression.trim().is_empty() {
         anyhow::bail!("Missing schedule and legacy expression for cron job")
     }
+    if expression.trim().eq_ignore_ascii_case("@reboot") {
+        return Ok(Schedule::Reboot);
+    }
 
     Ok(Schedule::Cron {
         expr: expression.to_string(),
@@ -2182,6 +2274,7 @@ fn convert_schedule_decl(decl: &zeroclaw_config::schema::CronScheduleDecl) -> Re
                 .with_timezone(&Utc);
             Ok(Schedule::At { at: parsed })
         }
+        CronScheduleDecl::Reboot => Ok(Schedule::Reboot),
     }
 }
 
@@ -2235,6 +2328,30 @@ fn add_column_if_missing(conn: &Connection, table: &str, name: &str, sql_type: &
 
 fn cron_db_path(config: &Config) -> std::path::PathBuf {
     config.data_dir.join("cron").join("jobs.db")
+}
+
+/// Claim the one-time reboot-job dispatch window for this cron DB. Only the
+/// daemon generation created by the OS process launch may pass `true`;
+/// scheduler starts after a config reload pass `false`. A `false` call still
+/// records the path so a later generation in the same process cannot open a
+/// startup window for it.
+pub(crate) fn claim_initial_reboot_startup(
+    config: &Config,
+    process_start_generation: bool,
+) -> bool {
+    let first_scheduler_start = REBOOT_PROCESS_STARTUPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cron_db_path(config));
+    process_start_generation && first_scheduler_start
+}
+
+#[cfg(test)]
+pub(crate) fn reset_reboot_startup_for_test(config: &Config) {
+    REBOOT_PROCESS_STARTUPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&cron_db_path(config));
 }
 
 // Read paths must not create the cron directory or jobs.db. If the DB already
@@ -2501,6 +2618,7 @@ fn apply_schema_and_migrations(conn: &Connection, config: &Config) -> Result<()>
     // recovery preserves only tokens whose manual-run guards are still live in
     // this process; all other locks are eligible for cleanup.
     add_column_if_missing(conn, "cron_jobs", "lock_token", "TEXT")?;
+    add_column_if_missing(conn, "cron_jobs", "reboot_process_id", "TEXT")?;
     add_column_if_missing(
         conn,
         "cron_jobs",
@@ -3623,6 +3741,65 @@ mod tests {
             0,
             "clearing again when idle releases nothing"
         );
+    }
+
+    #[test]
+    fn malformed_schedule_row_does_not_break_cron_queries() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let healthy = add_job(&config, "test-agent", "*/5 * * * *", "echo healthy").unwrap();
+        let malformed = add_job(&config, "test-agent", "*/5 * * * *", "echo malformed").unwrap();
+        let reboot_job = add_shell_job(
+            &config,
+            "test-agent",
+            None,
+            Schedule::Reboot,
+            "echo reboot",
+            None,
+        )
+        .unwrap();
+        let now = Utc::now();
+        with_initialized_connection(&config, |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET schedule = ?1, next_run = ?2 WHERE id = ?3",
+                params![
+                    "{not json",
+                    (now - ChronoDuration::minutes(1)).to_rfc3339(),
+                    malformed.id
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let reference = now + ChronoDuration::days(1);
+
+        let due = due_jobs(&config, reference).unwrap();
+        assert!(
+            due.iter().any(|job| job.id == healthy.id),
+            "healthy job must remain schedulable despite the malformed row: {due:?}"
+        );
+        assert!(
+            due.iter()
+                .all(|job| job.id != malformed.id && job.id != reboot_job.id),
+            "malformed and reboot rows must be excluded from due polling: {due:?}"
+        );
+
+        let overdue = all_overdue_jobs(&config, reference).unwrap();
+        assert!(
+            overdue.iter().any(|job| job.id == healthy.id),
+            "healthy job must remain eligible for catch-up: {overdue:?}"
+        );
+        assert!(
+            overdue
+                .iter()
+                .all(|job| job.id != malformed.id && job.id != reboot_job.id),
+            "malformed and reboot rows must be excluded from catch-up: {overdue:?}"
+        );
+
+        let reboot_rows = reboot_jobs(&config, None).unwrap();
+        assert_eq!(reboot_rows.len(), 1);
+        assert_eq!(reboot_rows[0].id, reboot_job.id);
+        assert_eq!(reboot_rows[0].schedule, Schedule::Reboot);
     }
 
     #[test]

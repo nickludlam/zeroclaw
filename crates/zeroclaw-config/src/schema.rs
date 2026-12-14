@@ -16910,6 +16910,8 @@ pub enum CronScheduleDecl {
     Every { every_ms: u64 },
     /// One-shot at an RFC 3339 timestamp.
     At { at: String },
+    /// Run once for each ZeroClaw process launch, excluding config reloads.
+    Reboot,
 }
 
 impl Default for CronScheduleDecl {

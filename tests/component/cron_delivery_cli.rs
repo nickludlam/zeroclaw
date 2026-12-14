@@ -93,6 +93,40 @@ fn stored_job(config_dir: &Path, id: &str) -> cron::CronJob {
 }
 
 #[test]
+fn cron_add_reboot_persists_process_startup_schedule() {
+    let dir = tempfile::tempdir().expect("temp config dir");
+    let config_dir = dir.path();
+    std::fs::write(config_dir.join("config.toml"), CONFIG_TOML).expect("write config");
+
+    let add = run(
+        config_dir,
+        &["cron", "add", "@reboot", "--agent", "default", "echo boot"],
+    );
+    assert_ok(&add, "cron add @reboot");
+    assert!(stdout_of(&add).contains("@reboot"));
+    let id = job_id_from(&add);
+    let job = stored_job(config_dir, &id);
+    assert_eq!(job.schedule, cron::Schedule::Reboot);
+    assert_eq!(job.expression, "@reboot");
+
+    let rejected = run(
+        config_dir,
+        &[
+            "cron",
+            "add",
+            "@reboot",
+            "--agent",
+            "default",
+            "--tz",
+            "UTC",
+            "echo invalid",
+        ],
+    );
+    assert!(!rejected.status.success());
+    assert!(stderr_of(&rejected).contains("does not accept a timezone"));
+}
+
+#[test]
 fn cron_update_patches_delivery_without_dropping_unspecified_fields() {
     let dir = tempfile::tempdir().expect("temp config dir");
     let config_dir = dir.path();

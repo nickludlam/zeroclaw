@@ -223,6 +223,7 @@ pub enum CronKind {
     At,
     Cron,
     Once,
+    Reboot,
 }
 
 /// Provider family. The inner enum carries the specific implementation;

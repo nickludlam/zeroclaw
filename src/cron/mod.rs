@@ -112,6 +112,17 @@ fn cron_update_payload_confirmation(
     }
 }
 
+fn cron_next_run_display(job: &CronJob) -> String {
+    schedule_next_run_display(&job.schedule, job.next_run)
+}
+
+fn print_cron_next(job: &CronJob, key: &str) {
+    println!(
+        "{}",
+        get_required_cli_string_with_args(key, &[("v", &cron_next_run_display(job))])
+    );
+}
+
 /// Print where a created/updated job's output will go, so an `ok` job status is
 /// never mistaken for a successful delivery.
 fn print_delivery_line(job: &CronJob) {
@@ -149,17 +160,19 @@ pub fn handle_command(command: crate::CronCommands, config: &Config) -> Result<(
                 )
             );
             for job in jobs {
+                let schedule = if matches!(job.schedule, Schedule::Reboot) {
+                    "@reboot".to_string()
+                } else {
+                    format!("{:?}", job.schedule)
+                };
+                let next_run = cron_next_run_display(&job);
                 let last_run = job
                     .last_run
                     .map_or_else(|| "never".into(), |d| d.to_rfc3339());
                 let last_status = job.last_status.unwrap_or_else(|| "n/a".into());
                 println!(
-                    "- {} | {:?} | next={} | last={} ({})",
-                    job.id,
-                    job.schedule,
-                    job.next_run.to_rfc3339(),
-                    last_run,
-                    last_status,
+                    "- {} | {} | next={} | last={} ({})",
+                    job.id, schedule, next_run, last_run, last_status,
                 );
                 if !job.command.is_empty() {
                     println!(
@@ -193,10 +206,7 @@ pub fn handle_command(command: crate::CronCommands, config: &Config) -> Result<(
             command,
         } => {
             require_configured_agent(config, &agent_alias)?;
-            let schedule = Schedule::Cron {
-                expr: expression,
-                tz,
-            };
+            let schedule = schedule_from_expression(expression, tz)?;
             let delivery = build_delivery(&delivery);
             if prompt {
                 let job = add_agent_job(
@@ -224,13 +234,7 @@ pub fn handle_command(command: crate::CronCommands, config: &Config) -> Result<(
                     "{}",
                     get_required_cli_string_with_args("cli-cron-expr", &[("v", &job.expression)])
                 );
-                println!(
-                    "{}",
-                    get_required_cli_string_with_args(
-                        "cli-cron-next",
-                        &[("v", &job.next_run.to_rfc3339())]
-                    )
-                );
+                print_cron_next(&job, "cli-cron-next");
                 println!(
                     "{}",
                     get_required_cli_string_with_args(
@@ -260,13 +264,7 @@ pub fn handle_command(command: crate::CronCommands, config: &Config) -> Result<(
                     "{}",
                     get_required_cli_string_with_args("cli-cron-expr2", &[("v", &job.expression)])
                 );
-                println!(
-                    "{}",
-                    get_required_cli_string_with_args(
-                        "cli-cron-next2",
-                        &[("v", &job.next_run.to_rfc3339())]
-                    )
-                );
+                print_cron_next(&job, "cli-cron-next2");
                 println!(
                     "{}",
                     get_required_cli_string_with_args("cli-cron-cmd", &[("v", &job.command)])
@@ -585,17 +583,25 @@ pub fn handle_command(command: crate::CronCommands, config: &Config) -> Result<(
                 let existing = existing
                     .as_ref()
                     .expect("existing job must be loaded when updating schedule");
-                let (existing_expr, existing_tz) = match &existing.schedule {
-                    Schedule::Cron {
-                        expr,
-                        tz: existing_tz,
-                    } => (expr.clone(), existing_tz.clone()),
-                    _ => bail!("Cannot update expression/tz on a non-cron schedule"),
-                };
-                Some(Schedule::Cron {
-                    expr: expression.unwrap_or(existing_expr),
-                    tz: tz.or(existing_tz),
-                })
+                if expression
+                    .as_deref()
+                    .is_some_and(|expr| expr.trim().eq_ignore_ascii_case("@reboot"))
+                {
+                    Some(schedule_from_expression(expression.unwrap(), tz)?)
+                } else {
+                    let (existing_expr, existing_tz) = match &existing.schedule {
+                        Schedule::Cron {
+                            expr,
+                            tz: existing_tz,
+                        } => (expr.clone(), existing_tz.clone()),
+                        Schedule::Reboot if expression.is_some() => (String::new(), None),
+                        _ => bail!("Cannot update expression/tz on a non-cron schedule"),
+                    };
+                    Some(Schedule::Cron {
+                        expr: expression.unwrap_or(existing_expr),
+                        tz: tz.or(existing_tz),
+                    })
+                }
             } else {
                 None
             };
@@ -645,13 +651,7 @@ pub fn handle_command(command: crate::CronCommands, config: &Config) -> Result<(
                 "{}",
                 get_required_cli_string_with_args("cli-cron-expr2", &[("v", &job.expression)])
             );
-            println!(
-                "{}",
-                get_required_cli_string_with_args(
-                    "cli-cron-next2",
-                    &[("v", &job.next_run.to_rfc3339())]
-                )
-            );
+            print_cron_next(&job, "cli-cron-next2");
             println!(
                 "{}",
                 cron_update_payload_confirmation(

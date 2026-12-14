@@ -9940,10 +9940,8 @@ impl RpcDispatcher {
         let config_writer_guard = self.ctx.config_authority.lock_config_writer().await;
         self.recheck_cron_write_authority(Method::CronAdd, &req.agent, true, &config_writer_guard)?;
         let config = self.ctx.config.read().clone();
-        let schedule = Schedule::Cron {
-            expr: req.schedule,
-            tz: req.tz,
-        };
+        let schedule = crate::cron::schedule_from_expression(req.schedule, req.tz)
+            .map_err(|e| rpc_err(INVALID_PARAMS, format!("Invalid cron schedule: {e}")))?;
         // An RPC request is not an approval. The command goes through the same
         // supervised-autonomy gate as the CLI and the gateway, so a medium- or
         // high-risk command is refused here instead of being stored as though
@@ -9989,15 +9987,22 @@ impl RpcDispatcher {
     async fn handle_cron_patch(&self, params: &Value) -> RpcResult {
         let req: CronPatchParams = parse_params(params)?;
         self.selector_agent(Method::CronPatch, &req.agent)?;
+        let schedule = req
+            .schedule
+            .map(|expression| {
+                crate::cron::schedule_from_expression(
+                    expression,
+                    if req.clear_tz == Some(true) {
+                        None
+                    } else {
+                        req.tz.clone()
+                    },
+                )
+            })
+            .transpose()
+            .map_err(|e| rpc_err(INVALID_PARAMS, format!("Invalid cron schedule: {e}")))?;
         let patch = CronJobPatch {
-            schedule: req.schedule.map(|s| Schedule::Cron {
-                expr: s,
-                tz: if req.clear_tz == Some(true) {
-                    None
-                } else {
-                    req.tz
-                },
-            }),
+            schedule,
             command: req.command,
             prompt: req.prompt,
             name: req.name,

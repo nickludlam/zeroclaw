@@ -7,7 +7,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use zeroclaw_config::schema::{Config, MqttConfig};
 
-use super::{GatewayReadinessReporter, SocketReadinessReporter};
+use super::{ChannelReadinessReporter, GatewayReadinessReporter, SocketReadinessReporter};
 use crate::LiveConfigAuthority;
 use crate::rpc::context::RpcContext;
 use crate::rpc::tui_identity::TuiRegistry;
@@ -108,8 +108,15 @@ pub type GatewayStarter = Box<
 >;
 
 /// Starts the supervised channel orchestrator for one daemon run/reload iteration.
-pub type ChannelsStarter =
-    Box<dyn Fn(LiveConfigAuthority, CancellationToken) -> StarterFuture + Send + Sync>;
+pub type ChannelsStarter = Box<
+    dyn Fn(
+            LiveConfigAuthority,
+            CancellationToken,
+            Option<ChannelReadinessReporter>,
+        ) -> StarterFuture
+        + Send
+        + Sync,
+>;
 
 /// Starts the local IPC transport and optionally reports its secured bind.
 pub type SocketStarter = Box<
@@ -304,7 +311,7 @@ mod tests {
     }
 
     fn channels_starter() -> ChannelsStarter {
-        Box::new(|_, _| Box::pin(async { Ok(()) }))
+        Box::new(|_, _, _| Box::pin(async { Ok(()) }))
     }
 
     fn socket_starter() -> SocketStarter {
@@ -389,7 +396,7 @@ mod tests {
         });
         let channels: ChannelsStarter = Box::new({
             let expected_handle = expected_handle.clone();
-            move |received_authority, _| {
+            move |received_authority, _, _| {
                 assert!(
                     expected_handle.same_storage(&received_authority.live_handle()),
                     "channels starter must receive the daemon generation's authority"
@@ -410,6 +417,6 @@ mod tests {
             None,
             None,
         ));
-        std::mem::drop(channels(authority, CancellationToken::new()));
+        std::mem::drop(channels(authority, CancellationToken::new(), None));
     }
 }

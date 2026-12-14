@@ -13,22 +13,25 @@ pub mod outbox;
 pub mod scheduler;
 
 pub use schedule::{
-    next_run_for_schedule, normalize_expression, schedule_cron_expression, validate_schedule,
+    next_run_for_schedule, normalize_expression, schedule_cron_expression,
+    schedule_from_expression, schedule_next_run_display, validate_schedule,
 };
 pub use store::{
     RunOutcomes, RunProvenance, add_agent_job, all_overdue_jobs, claim_job, claim_job_for_agent,
-    claim_job_for_agent_with_token, clear_stale_locks, due_jobs, get_job, get_job_for_agent,
-    job_not_found, list_jobs, list_jobs_by_agent, list_runs, list_runs_for_agent, record_last_run,
-    record_last_run_with_status, record_run, release_job, release_job_for_token, remove_job,
-    remove_job_for_agent, remove_jobs_by_agent, rename_jobs_by_agent, reschedule_after_run,
-    reschedule_after_run_with_status, resolve_job_id_or_name, skip_missed_run,
-    sync_declarative_jobs, update_job, update_job_for_agent, update_job_reassigning_owner,
+    claim_job_for_agent_with_token, claim_reboot_job, clear_stale_locks, due_jobs, get_job,
+    get_job_for_agent, job_not_found, list_jobs, list_jobs_by_agent, list_runs,
+    list_runs_for_agent, reboot_jobs, record_last_run, record_last_run_with_status, record_run,
+    release_job, release_job_for_token, remove_job, remove_job_for_agent, remove_jobs_by_agent,
+    rename_jobs_by_agent, reschedule_after_run, reschedule_after_run_with_status,
+    resolve_job_id_or_name, skip_missed_run, sync_declarative_jobs, update_job,
+    update_job_for_agent, update_job_reassigning_owner,
 };
-pub(crate) use store::{finish_agent_claim, update_job_authorized};
+pub(crate) use store::{claim_initial_reboot_startup, finish_agent_claim, update_job_authorized};
 #[cfg(test)]
 pub(crate) use store::{
     force_release_failure_for_tests, notify_patch_writer_wait_for_test,
-    reset_write_connection_count_for_tests, write_connection_count_for_tests,
+    reset_reboot_startup_for_test, reset_write_connection_count_for_tests,
+    write_connection_count_for_tests,
 };
 pub use types::{
     CronJob, CronJobPatch, CronRun, DeliveryConfig, JobType, Schedule, SessionTarget,

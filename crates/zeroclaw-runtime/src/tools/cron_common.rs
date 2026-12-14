@@ -32,7 +32,7 @@ pub(crate) fn cron_add_output(job: &CronJob) -> Value {
         "name": job.name,
         "job_type": job.job_type,
         "schedule": job.schedule,
-        "next_run": job.next_run,
+        "next_run": next_run_display_value(job),
         "next_run_utc": job.next_run,
         "schedule_timezone": fields.schedule_timezone,
         "timezone_source": fields.timezone_source,
@@ -46,12 +46,23 @@ pub(crate) fn cron_job_output(job: &CronJob) -> serde_json::Result<Value> {
     let mut output = serde_json::to_value(job)?;
     if let Value::Object(ref mut object) = output {
         let fields = timezone_confirmation_fields(job);
+        if matches!(job.schedule, Schedule::Reboot) {
+            object.insert("next_run".to_string(), json!("@reboot"));
+        }
         object.insert("next_run_utc".to_string(), json!(job.next_run));
         object.insert("schedule_timezone".to_string(), fields.schedule_timezone);
         object.insert("timezone_source".to_string(), fields.timezone_source);
         object.insert("next_run_local".to_string(), fields.next_run_local);
     }
     Ok(output)
+}
+
+fn next_run_display_value(job: &CronJob) -> Value {
+    if matches!(job.schedule, Schedule::Reboot) {
+        json!("@reboot")
+    } else {
+        json!(job.next_run)
+    }
 }
 
 struct TimezoneConfirmationFields {
@@ -77,11 +88,13 @@ fn timezone_confirmation_fields(job: &CronJob) -> TimezoneConfirmationFields {
             timezone_source: json!("runtime_local"),
             next_run_local: json!(job.next_run.with_timezone(&chrono::Local).to_rfc3339()),
         },
-        Schedule::At { .. } | Schedule::Every { .. } => TimezoneConfirmationFields {
-            schedule_timezone: Value::Null,
-            timezone_source: json!("not_applicable"),
-            next_run_local: Value::Null,
-        },
+        Schedule::At { .. } | Schedule::Every { .. } | Schedule::Reboot => {
+            TimezoneConfirmationFields {
+                schedule_timezone: Value::Null,
+                timezone_source: json!("not_applicable"),
+                next_run_local: Value::Null,
+            }
+        }
     }
 }
 

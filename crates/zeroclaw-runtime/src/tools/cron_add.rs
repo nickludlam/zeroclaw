@@ -60,8 +60,9 @@ impl CronAddTool {
             "Invalid schedule: expected a JSON object with a \"kind\" field, got plain string {got}. \
              Use one of: {{\"kind\":\"cron\",\"expr\":\"0 9 * * 1-5\"}}, \
              {{\"kind\":\"at\",\"at\":\"2025-12-31T23:59:00Z\"}}, \
-             {{\"kind\":\"after\",\"after_seconds\":600}} for one-shot relative reminders, or \
-             {{\"kind\":\"every\",\"every_ms\":3600000}}"
+             {{\"kind\":\"after\",\"after_seconds\":600}} for one-shot relative reminders, \
+             {{\"kind\":\"every\",\"every_ms\":3600000}}, or \
+             {{\"kind\":\"reboot\"}} for ZeroClaw process startup"
         ))
     }
 
@@ -183,7 +184,7 @@ impl Tool for CronAddTool {
     }
 
     fn description(&self) -> &str {
-        "Create a scheduled cron job (shell or agent) with cron/at/after/every schedules. \
+        "Create a scheduled cron job (shell or agent) with cron/at/after/every/reboot schedules. \
          Use job_type='agent' with a prompt to run the AI agent on schedule. \
          For relative one-shot reminders such as 'in 10 minutes' or 'after 2 hours', \
          use schedule={\"kind\":\"after\",\"after_seconds\":...}; the runtime resolves it \
@@ -208,7 +209,7 @@ impl Tool for CronAddTool {
                 // is ever wired up, SchemaCleanr::clean_for_gemini must be applied before
                 // tool specs are sent. See `zeroclaw_api::schema::SchemaCleanr::clean_for_gemini`.
                 "schedule": {
-                    "description": "When to run the job. Exactly one of four forms must be used. Prefer 'after' for relative one-shot reminders.",
+                    "description": "When to run the job. Exactly one of five forms must be used. Prefer 'after' for relative one-shot reminders. 'reboot' runs once per ZeroClaw process launch and does not run on config reload.",
                     "oneOf": [
                         {
                             "type": "object",
@@ -246,6 +247,14 @@ impl Tool for CronAddTool {
                                 "every_ms": { "type": "integer", "description": "Interval in milliseconds, e.g. 3600000 for every hour" }
                             },
                             "required": ["kind", "every_ms"]
+                        },
+                        {
+                            "type": "object",
+                            "description": "Run once for each ZeroClaw process launch. Config reloads do not retrigger it. Example: {\"kind\":\"reboot\"}",
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["reboot"] }
+                            },
+                            "required": ["kind"]
                         }
                     ]
                 },
@@ -634,6 +643,28 @@ mod tests {
 
         assert!(result.success, "{:?}", result.error);
         assert!(result.output.contains("next_run"));
+    }
+
+    #[tokio::test]
+    async fn reboot_schedule_reports_process_startup_display() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+        let result = tool
+            .execute(json!({
+                "schedule": { "kind": "reboot" },
+                "job_type": "shell",
+                "command": "echo boot"
+            }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(output["schedule"]["kind"], "reboot");
+        assert_eq!(output["next_run"], "@reboot");
+        assert!(output["next_run_utc"].is_string());
+        assert_eq!(output["timezone_source"], "not_applicable");
     }
 
     #[tokio::test]
@@ -1365,14 +1396,14 @@ mod tests {
         let top_required = schema["required"].as_array().expect("top-level required");
         assert!(top_required.iter().any(|v| v == "schedule"));
 
-        // schedule is a oneOf with four variants: cron, at, after, every
+        // schedule is a oneOf with five variants: cron, at, after, every, reboot
         let one_of = schema["properties"]["schedule"]["oneOf"]
             .as_array()
             .expect("schedule.oneOf must be an array");
         assert_eq!(
             one_of.len(),
-            4,
-            "expected cron, at, after, and every variants"
+            5,
+            "expected cron, at, after, every, and reboot variants"
         );
 
         let kinds: Vec<&str> = one_of
@@ -1383,6 +1414,7 @@ mod tests {
         assert!(kinds.contains(&"at"), "missing at variant");
         assert!(kinds.contains(&"after"), "missing after variant");
         assert!(kinds.contains(&"every"), "missing every variant");
+        assert!(kinds.contains(&"reboot"), "missing reboot variant");
 
         // Each variant declares its required fields and duration fields are typed integers.
         for variant in one_of {
@@ -1429,6 +1461,7 @@ mod tests {
                         "every_ms must be typed as integer"
                     );
                 }
+                "reboot" => assert_eq!(req, ["kind"]),
                 _ => panic!("unexpected kind: {kind}"),
             }
         }

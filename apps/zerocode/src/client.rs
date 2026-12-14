@@ -4883,6 +4883,7 @@ pub enum CronSchedule {
     Every {
         every_ms: u64,
     },
+    Reboot,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

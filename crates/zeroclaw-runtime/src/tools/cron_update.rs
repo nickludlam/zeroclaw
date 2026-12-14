@@ -149,7 +149,7 @@ impl Tool for CronUpdateTool {
                         // is ever wired up, SchemaCleanr::clean_for_gemini must be applied before
                         // tool specs are sent. See `zeroclaw_api::schema::SchemaCleanr::clean_for_gemini`.
                         "schedule": {
-                            "description": "New schedule for the job. Exactly one of three forms must be used.",
+                            "description": "New schedule for the job. Exactly one of four forms must be used. 'reboot' runs once per ZeroClaw process launch and does not run on config reload.",
                             "oneOf": [
                                 {
                                     "type": "object",
@@ -178,6 +178,14 @@ impl Tool for CronUpdateTool {
                                         "every_ms": { "type": "integer", "description": "Interval in milliseconds, e.g. 3600000 for every hour" }
                                     },
                                     "required": ["kind", "every_ms"]
+                                },
+                                {
+                                    "type": "object",
+                                    "description": "Run once for each ZeroClaw process launch. Config reloads do not retrigger it. Example: {\"kind\":\"reboot\"}",
+                                    "properties": {
+                                        "kind": { "type": "string", "enum": ["reboot"] }
+                                    },
+                                    "required": ["kind"]
                                 }
                             ]
                         },
@@ -751,11 +759,15 @@ mod tests {
             "command description must document the agent-job compatibility mapping"
         );
 
-        // patch.schedule is a oneOf with exactly 3 variants: cron, at, every
+        // patch.schedule is a oneOf with exactly 4 variants: cron, at, every, reboot
         let one_of = schema["properties"]["patch"]["properties"]["schedule"]["oneOf"]
             .as_array()
             .expect("patch.schedule.oneOf must be an array");
-        assert_eq!(one_of.len(), 3, "expected cron, at, and every variants");
+        assert_eq!(
+            one_of.len(),
+            4,
+            "expected cron, at, every, and reboot variants"
+        );
 
         let kinds: Vec<&str> = one_of
             .iter()
@@ -764,6 +776,7 @@ mod tests {
         assert!(kinds.contains(&"cron"), "missing cron variant");
         assert!(kinds.contains(&"at"), "missing at variant");
         assert!(kinds.contains(&"every"), "missing every variant");
+        assert!(kinds.contains(&"reboot"), "missing reboot variant");
 
         // Each variant declares its required fields and every_ms is typed integer
         for variant in one_of {
@@ -794,6 +807,7 @@ mod tests {
                         "every_ms must be typed as integer"
                     );
                 }
+                "reboot" => assert_eq!(req, ["kind"]),
                 _ => panic!("unexpected schedule kind: {kind}"),
             }
         }

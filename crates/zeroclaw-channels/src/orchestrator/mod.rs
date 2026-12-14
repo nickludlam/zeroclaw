@@ -17413,6 +17413,7 @@ pub async fn start_channels_with_authority(
         sop_audit,
         None,
         sop_driver_sink,
+        None,
     ))
     .await
 }
@@ -17440,6 +17441,7 @@ pub async fn start_channels_with_plugin_webhooks(
         sop_audit,
         plugin_webhooks,
         sop_driver_sink,
+        None,
     )
     .await
 }
@@ -17484,6 +17486,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     sop_audit: Option<Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
     plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
+    channel_readiness: Option<zeroclaw_runtime::daemon::ChannelReadinessReporter>,
 ) -> Result<()> {
     let plugin_webhook_registry_lease = plugin_webhooks
         .as_ref()
@@ -18335,6 +18338,9 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     drop(tx);
     drop(publication_guard);
     zeroclaw_runtime::health::mark_component_ok("channels");
+    if let Some(readiness) = channel_readiness.as_ref() {
+        readiness.report_ready();
+    }
     println!("  Listening for messages... (Ctrl+C to stop)");
     println!();
     let max_in_flight =

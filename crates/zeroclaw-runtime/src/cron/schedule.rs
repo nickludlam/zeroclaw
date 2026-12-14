@@ -6,6 +6,18 @@ use cron::Schedule as CronExprSchedule;
 use std::str::FromStr;
 pub use zeroclaw_infra::cron_expr::normalize_expression;
 
+pub fn schedule_from_expression(expression: String, tz: Option<String>) -> Result<Schedule> {
+    if expression.trim().eq_ignore_ascii_case("@reboot") {
+        anyhow::ensure!(tz.is_none(), "@reboot does not accept a timezone");
+        Ok(Schedule::Reboot)
+    } else {
+        Ok(Schedule::Cron {
+            expr: expression,
+            tz,
+        })
+    }
+}
+
 pub fn next_run_for_schedule(schedule: &Schedule, from: DateTime<Utc>) -> Result<DateTime<Utc>> {
     match schedule {
         Schedule::Cron { expr, tz } => {
@@ -46,6 +58,7 @@ pub fn next_run_for_schedule(schedule: &Schedule, from: DateTime<Utc>) -> Result
             }
         }
         Schedule::At { at } => Ok(*at),
+        Schedule::Reboot => Ok(from),
         Schedule::Every { every_ms } => {
             if *every_ms == 0 {
                 anyhow::bail!("Invalid schedule: every_ms must be > 0");
@@ -93,13 +106,25 @@ pub fn validate_schedule(schedule: &Schedule, now: DateTime<Utc>) -> Result<()> 
             }
             Ok(())
         }
+        Schedule::Reboot => Ok(()),
     }
 }
 
 pub fn schedule_cron_expression(schedule: &Schedule) -> Option<String> {
     match schedule {
         Schedule::Cron { expr, .. } => Some(expr.clone()),
+        Schedule::Reboot => Some("@reboot".to_string()),
         _ => None,
+    }
+}
+
+/// Human-readable next-run text shared by CLI and tool output. A reboot job
+/// has no wall-clock next occurrence; its armed timestamp is an implementation
+/// detail, not a schedule the operator can wait for.
+pub fn schedule_next_run_display(schedule: &Schedule, next_run: DateTime<Utc>) -> String {
+    match schedule {
+        Schedule::Reboot => "@reboot".to_string(),
+        _ => next_run.to_rfc3339(),
     }
 }
 
@@ -158,6 +183,24 @@ mod tests {
                 "{expr} in {tz} after {from}"
             );
         }
+    }
+
+    #[test]
+    fn reboot_expression_has_no_timezone_and_uses_armed_timestamp() {
+        let now = Utc::now();
+        let schedule = schedule_from_expression("@reboot".to_string(), None).unwrap();
+        assert_eq!(schedule, Schedule::Reboot);
+        assert_eq!(next_run_for_schedule(&schedule, now).unwrap(), now);
+        assert_eq!(
+            schedule_cron_expression(&schedule).as_deref(),
+            Some("@reboot")
+        );
+        assert_eq!(schedule_next_run_display(&schedule, now), "@reboot");
+        assert_eq!(
+            schedule_next_run_display(&Schedule::Every { every_ms: 60_000 }, now),
+            now.to_rfc3339()
+        );
+        assert!(schedule_from_expression("@reboot".to_string(), Some("UTC".into())).is_err());
     }
 
     #[test]

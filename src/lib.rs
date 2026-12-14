@@ -709,16 +709,18 @@ pub enum CronCommands {
     #[command(long_about = "\
 Add a new recurring scheduled task.
 
-Uses standard 5-field cron syntax: 'min hour day month weekday'. \
+Uses standard 5-field cron syntax: 'min hour day month weekday', or '@reboot' \
+to run once for each ZeroClaw process launch (config reloads are excluded). \
 When --tz is omitted, cron schedules use the runtime local timezone. \
 For user-facing schedules, pass --tz with an explicit IANA timezone.
 
 Examples:
   zeroclaw cron add '0 9 * * 1-5' 'Good morning' --agent sentinel --prompt --tz America/New_York
   zeroclaw cron add '*/30 * * * *' 'Check system health' --agent sentinel --prompt
-  zeroclaw cron add '*/5 * * * *' 'echo ok' --agent sentinel")]
+  zeroclaw cron add '*/5 * * * *' 'echo ok' --agent sentinel
+  zeroclaw cron add '@reboot' 'Run startup checks' --agent sentinel --prompt")]
     Add {
-        /// Cron expression
+        /// Cron expression or @reboot for ZeroClaw process startup
         expression: String,
         /// Configured agent alias the cron job runs as. Required —
         /// there is no default agent.

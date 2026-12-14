@@ -1666,6 +1666,7 @@ impl Dashboard {
                     CronSchedule::Cron { expr, .. } => expr.clone(),
                     CronSchedule::At { at } => format!("at {at}"),
                     CronSchedule::Every { every_ms } => format!("every {}s", every_ms / 1000),
+                    CronSchedule::Reboot => "@reboot".to_string(),
                 };
                 ListItem::new(Line::from(vec![
                     Span::styled(format!("{dot} "), status_style),
@@ -1718,6 +1719,12 @@ impl Dashboard {
             }
             CronSchedule::At { at } => format!("at: {at}"),
             CronSchedule::Every { every_ms } => format!("every: {}s", every_ms / 1000),
+            CronSchedule::Reboot => "@reboot".to_string(),
+        };
+        let next_run = if matches!(&j.schedule, CronSchedule::Reboot) {
+            "@reboot"
+        } else {
+            &j.next_run
         };
 
         let mut lines = vec![
@@ -1740,7 +1747,7 @@ impl Dashboard {
                 &crate::i18n::t("zc-dashboard-detail-created"),
                 &j.created_at,
             ),
-            detail_line(&crate::i18n::t("zc-dashboard-detail-next-run"), &j.next_run),
+            detail_line(&crate::i18n::t("zc-dashboard-detail-next-run"), next_run),
             detail_line(
                 &crate::i18n::t("zc-dashboard-detail-last-run"),
                 j.last_run.as_deref().unwrap_or("\u{2014}"),

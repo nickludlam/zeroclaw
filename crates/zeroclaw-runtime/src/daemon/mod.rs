@@ -147,6 +147,8 @@ struct StartupReadiness {
     gateway_addr: Option<std::net::SocketAddr>,
     socket_generation: u64,
     socket_ready: bool,
+    channels_generation: u64,
+    channels_ready: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -297,10 +299,24 @@ impl SocketReadinessReporter {
     }
 }
 
+#[derive(Clone)]
+pub struct ChannelReadinessReporter(std::sync::Arc<dyn Fn() + Send + Sync>);
+
+impl ChannelReadinessReporter {
+    pub fn new(report: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(report))
+    }
+
+    pub fn report_ready(&self) {
+        (self.0)();
+    }
+}
+
 #[derive(Clone, Copy)]
 enum StartupComponent {
     Gateway,
     Socket,
+    Channels,
 }
 
 struct StartupReadinessAttempt {
@@ -373,6 +389,38 @@ impl StartupReadinessAttempt {
             None => (None, None),
         }
     }
+
+    fn channels(
+        readiness_tx: Option<tokio::sync::watch::Sender<StartupReadiness>>,
+    ) -> (Option<Self>, Option<ChannelReadinessReporter>) {
+        match readiness_tx {
+            Some(readiness_tx) => {
+                let mut generation = 0;
+                readiness_tx.send_modify(|state| {
+                    state.channels_generation = state.channels_generation.wrapping_add(1);
+                    state.channels_ready = false;
+                    generation = state.channels_generation;
+                });
+                let report_tx = readiness_tx.clone();
+                let reporter = ChannelReadinessReporter::new(move || {
+                    report_tx.send_modify(|state| {
+                        if state.channels_generation == generation {
+                            state.channels_ready = true;
+                        }
+                    });
+                });
+                (
+                    Some(Self {
+                        readiness_tx,
+                        component: StartupComponent::Channels,
+                        generation,
+                    }),
+                    Some(reporter),
+                )
+            }
+            None => (None, None),
+        }
+    }
 }
 
 impl Drop for StartupReadinessAttempt {
@@ -386,6 +434,10 @@ impl Drop for StartupReadinessAttempt {
                 state.socket_generation = state.socket_generation.wrapping_add(1);
                 state.socket_ready = false;
             }
+            StartupComponent::Channels if state.channels_generation == self.generation => {
+                state.channels_generation = state.channels_generation.wrapping_add(1);
+                state.channels_ready = false;
+            }
             _ => {}
         });
     }
@@ -395,6 +447,12 @@ mod registry;
 pub use registry::{DaemonInboundAuthority, DaemonRegistry, GatewayReloadControls};
 
 const STATUS_FLUSH_SECONDS: u64 = 5;
+
+/// True once this OS process has started its first daemon generation. Only that
+/// generation owns the process-startup cron dispatch window; later generations
+/// are config reloads even when they start the scheduler for the first time.
+static DAEMON_PROCESS_GENERATION_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonExit {
@@ -723,6 +781,8 @@ pub async fn run_with_authority(
     DaemonExit,
     Option<crate::live_config_authority::ConfigOwnershipGuard>,
 )> {
+    let process_start_generation =
+        !DAEMON_PROCESS_GENERATION_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel);
     let config = live_config_authority.snapshot_config();
     let initial_backoff = config.reliability.channel_initial_backoff_secs.max(1);
     let max_backoff = config
@@ -767,13 +827,14 @@ pub async fn run_with_authority(
         registry.take_channel_registry_clearer(),
     ));
     let (gateway_shutdown_tx, _) = tokio::sync::watch::channel::<bool>(false);
-    let (startup_readiness_tx, startup_readiness_rx) = if startup_feedback_enabled {
+    // Always create the readiness channel: the terminal feedback banner uses it
+    // when enabled, and the scheduler's @reboot startup gate always uses it.
+    let (startup_readiness_tx, startup_readiness_rx) = {
         let (tx, rx) = tokio::sync::watch::channel(StartupReadiness::default());
         (Some(tx), Some(rx))
-    } else {
-        (None, None)
     };
     let (socket_startup_tracker, socket_startup_rx) = SocketStartupTracker::new();
+    let mut channels_required = false;
     let mut gateway_required = false;
     let mut socket_required = false;
 
@@ -946,10 +1007,12 @@ pub async fn run_with_authority(
 
     if let Some(channels_start) = registry.take_channels_start() {
         if has_supervised_channels(&config) {
+            channels_required = true;
             let channels_start = std::sync::Arc::new(channels_start);
             let cancel_for_supervisor = channels_cancel.clone();
             let generation_control = channel_generation_control.clone();
             let channels_live_config_authority = live_config_authority.clone();
+            let channels_readiness_tx = startup_readiness_tx.clone();
             channels_handle = Some(spawn_component_supervisor(
                 "channels",
                 initial_backoff,
@@ -960,17 +1023,23 @@ pub async fn run_with_authority(
                     let cancel = cancel_for_supervisor.clone();
                     let generation_control = generation_control.clone();
                     let live_config_authority = channels_live_config_authority.clone();
+                    let readiness_tx = channels_readiness_tx.clone();
                     async move {
-                        let Some(attempt) = generation_control.begin_attempt(&cancel) else {
+                        let Some(generation_attempt) = generation_control.begin_attempt(&cancel)
+                        else {
                             // A retired generation must never retry the old
                             // configuration. Wait for daemon shutdown/reload
                             // so the generic supervisor cannot hot-loop.
                             cancel.cancelled().await;
                             return Ok(());
                         };
-                        let attempt_cancel = attempt.cancel();
-                        let result = start(live_config_authority, attempt_cancel).await;
-                        drop(attempt);
+                        let (readiness_attempt, readiness_reporter) =
+                            StartupReadinessAttempt::channels(readiness_tx);
+                        let _readiness_attempt = readiness_attempt;
+                        let attempt_cancel = generation_attempt.cancel();
+                        let result =
+                            start(live_config_authority, attempt_cancel, readiness_reporter).await;
+                        drop(generation_attempt);
                         result
                     }
                 },
@@ -1329,9 +1398,36 @@ pub async fn run_with_authority(
     }
 
     if config.scheduler.enabled {
+        let (startup_gate_tx, startup_gate_rx) = tokio::sync::watch::channel(false);
+        if let Some(mut readiness_rx) = startup_readiness_rx.clone() {
+            let gate_cancel = channels_cancel.clone();
+            handles.push(zeroclaw_spawn::spawn!(async move {
+                let ready = readiness_rx.wait_for(|state| {
+                    daemon_startup_requirements_met(
+                        state,
+                        channels_required,
+                        gateway_required,
+                        socket_required,
+                    )
+                });
+                tokio::select! {
+                    biased;
+                    _ = gate_cancel.cancelled() => {}
+                    result = ready => {
+                        if result.is_ok() {
+                            let _ = startup_gate_tx.send(true);
+                        }
+                    }
+                }
+            }));
+        } else {
+            let _ = startup_gate_tx.send(true);
+        }
         let scheduler_cfg = config.clone();
         let scheduler_event_tx = event_tx.clone();
         let scheduler_cancel = channels_cancel.clone();
+        let scheduler_process_start = process_start_generation;
+        let scheduler_startup_gate = startup_gate_rx;
         handles.push(spawn_component_supervisor(
             "scheduler",
             initial_backoff,
@@ -1342,12 +1438,15 @@ pub async fn run_with_authority(
                 let tx = scheduler_event_tx.clone();
                 let cancel = scheduler_cancel.clone();
                 let execution_capability = daemon_execution_capability.clone();
+                let startup_gate = scheduler_startup_gate.clone();
                 async move {
                     Box::pin(crate::cron::scheduler::run_with_capability(
                         cfg,
                         Some(tx),
                         cancel,
                         Some(execution_capability),
+                        scheduler_process_start,
+                        Some(startup_gate),
                     ))
                     .await
                 }
@@ -1556,6 +1655,17 @@ async fn await_startup_readiness(
             .map(|state| *state),
         None => Some(StartupReadiness::default()),
     }
+}
+
+fn daemon_startup_requirements_met(
+    state: &StartupReadiness,
+    channels_required: bool,
+    gateway_required: bool,
+    socket_required: bool,
+) -> bool {
+    (!channels_required || state.channels_ready)
+        && (!gateway_required || state.gateway_addr.is_some())
+        && (!socket_required || state.socket_ready)
 }
 
 async fn await_socket_startup(
@@ -3584,7 +3694,7 @@ mod tests {
         let reload_rx = std::sync::Arc::new(parking_lot::Mutex::new(Some(reload_rx)));
 
         let mut registry = DaemonRegistry::new();
-        registry.register_channels(Box::new(move |authority, cancel| {
+        registry.register_channels(Box::new(move |authority, cancel, _readiness| {
             let attempt_tx = attempt_tx.clone();
             let attempt = attempts_for_channels.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let published_rx = (attempt == 0).then(|| published_rx.lock().take().unwrap());
@@ -4016,6 +4126,37 @@ mod tests {
         .expect("both endpoints should report readiness");
         assert_eq!(readiness.gateway_addr, Some(actual_addr));
         assert!(readiness.socket_ready);
+    }
+
+    #[tokio::test]
+    async fn channels_readiness_attempt_reports_and_clears_with_its_generation() {
+        let (readiness_tx, _readiness_rx) =
+            tokio::sync::watch::channel(StartupReadiness::default());
+        let (attempt, reporter) = StartupReadinessAttempt::channels(Some(readiness_tx.clone()));
+        let reporter = reporter.expect("channels readiness reporter");
+
+        assert!(!daemon_startup_requirements_met(
+            &readiness_tx.borrow(),
+            true,
+            false,
+            false
+        ));
+        reporter.report_ready();
+        assert!(readiness_tx.borrow().channels_ready);
+        assert!(daemon_startup_requirements_met(
+            &readiness_tx.borrow(),
+            true,
+            false,
+            false
+        ));
+
+        drop(attempt);
+        assert!(!readiness_tx.borrow().channels_ready);
+        reporter.report_ready();
+        assert!(
+            !readiness_tx.borrow().channels_ready,
+            "a stale reporter must not mark a replacement generation ready"
+        );
     }
 
     #[tokio::test]

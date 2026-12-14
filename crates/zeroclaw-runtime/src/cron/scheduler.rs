@@ -3,9 +3,9 @@ use crate::cron::store::{
     persist_run_result,
 };
 use crate::cron::{
-    CronJob, DeliveryConfig, JobType, Schedule, SessionTarget, all_overdue_jobs, claim_job,
-    clear_stale_locks, due_jobs, next_run_for_schedule, release_job, skip_missed_run,
-    sync_declarative_jobs,
+    CronJob, DeliveryConfig, JobType, Schedule, SessionTarget, all_overdue_jobs,
+    claim_initial_reboot_startup, claim_job, claim_reboot_job, clear_stale_locks, due_jobs,
+    next_run_for_schedule, reboot_jobs, release_job, skip_missed_run, sync_declarative_jobs,
 };
 use crate::live_config_authority::{
     AgentExecutionAdmission, AgentExecutionCapability, AgentExecutionSelection,
@@ -25,6 +25,7 @@ use zeroclaw_log::Instrument;
 
 const MIN_POLL_SECONDS: u64 = 5;
 const SHELL_JOB_TIMEOUT_SECS: u64 = 120;
+const REBOOT_STARTUP_READINESS_TIMEOUT: Duration = Duration::from_secs(30);
 const SCHEDULER_COMPONENT: &str = "scheduler";
 const CRON_AGENT_DEFAULT_EXCLUDED_TOOLS: &[&str] = &[
     "cron_add",
@@ -122,6 +123,39 @@ pub struct ManualCronRunResult {
     pub duration_ms: i64,
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
+}
+
+enum StartupGateOutcome {
+    Ready,
+    TimedOut,
+    Cancelled,
+}
+
+async fn await_reboot_startup_gate(
+    startup_gate: Option<tokio::sync::watch::Receiver<bool>>,
+    cancel: &CancellationToken,
+) -> StartupGateOutcome {
+    let Some(mut startup_gate) = startup_gate else {
+        return StartupGateOutcome::Ready;
+    };
+    let wait = async {
+        loop {
+            if *startup_gate.borrow() {
+                return true;
+            }
+            if startup_gate.changed().await.is_err() {
+                return false;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => StartupGateOutcome::Cancelled,
+        result = time::timeout(REBOOT_STARTUP_READINESS_TIMEOUT, wait) => match result {
+            Ok(true) => StartupGateOutcome::Ready,
+            Ok(false) | Err(_) => StartupGateOutcome::TimedOut,
+        }
+    }
 }
 
 /// How the configured delivery attempt for a run resolved — the delivery
@@ -478,7 +512,7 @@ pub async fn run(
     event_tx: EventBroadcast,
     cancel: CancellationToken,
 ) -> Result<()> {
-    run_with_capability(config, event_tx, cancel, None).await
+    run_with_capability(config, event_tx, cancel, None, true, None).await
 }
 
 pub async fn run_with_capability(
@@ -486,6 +520,8 @@ pub async fn run_with_capability(
     event_tx: EventBroadcast,
     cancel: CancellationToken,
     execution_capability: Option<AgentExecutionCapability>,
+    process_start_generation: bool,
+    startup_gate: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
     let poll_secs = config.reliability.scheduler_poll_secs.max(MIN_POLL_SECONDS);
     let mut interval = time::interval(Duration::from_secs(poll_secs));
@@ -542,6 +578,26 @@ pub async fn run_with_capability(
         ),
     }
 
+    let initial_reboot_startup = claim_initial_reboot_startup(&config, process_start_generation);
+    let process_id = crate::control_plane::boot::process_identity();
+    let recovered_reboot_jobs = if initial_reboot_startup {
+        Vec::new()
+    } else {
+        match reboot_jobs(&config, Some(process_id)) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(serde_json::json!({"error": format!("{}", e)})),
+                    "Failed to query interrupted reboot cron jobs"
+                );
+                Vec::new()
+            }
+        }
+    };
+
     // ── Stale-lock recovery: any in-flight lock present at boot was left by a
     //    run that died with the previous process. Clear it so those jobs are
     //    eligible again instead of being wedged out of `due_jobs` forever.
@@ -561,6 +617,48 @@ pub async fn run_with_capability(
             "Failed to clear stale cron in-flight locks at startup"
         ),
     }
+
+    let startup_reboot_jobs = if initial_reboot_startup {
+        match reboot_jobs(&config, None) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(serde_json::json!({"error": format!("{}", e)})),
+                    "Failed to query reboot cron jobs at process startup"
+                );
+                Vec::new()
+            }
+        }
+    } else {
+        recovered_reboot_jobs
+    };
+    if !startup_reboot_jobs.is_empty() {
+        match await_reboot_startup_gate(startup_gate, &cancel).await {
+            StartupGateOutcome::Ready => {}
+            StartupGateOutcome::TimedOut => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(serde_json::json!({
+                            "timeout_secs": REBOOT_STARTUP_READINESS_TIMEOUT.as_secs(),
+                        })),
+                    "Reboot cron jobs: timed out waiting for daemon startup readiness; dispatching anyway"
+                );
+            }
+            StartupGateOutcome::Cancelled => return Ok(()),
+        }
+    }
+    process_reboot_jobs(
+        &config,
+        startup_reboot_jobs,
+        &event_tx,
+        execution_capability.clone(),
+    )
+    .await;
 
     if config.scheduler.catch_up_on_startup {
         catch_up_overdue_jobs(&config, &event_tx, execution_capability.clone()).await;
@@ -652,6 +750,62 @@ fn resolve_execution_target(
         job.id
     );
     Ok((agent_alias, execution_admission, effective_config))
+}
+
+fn claim_reboot_jobs(config: &Config, jobs: Vec<CronJob>, process_id: &str) -> Vec<CronJob> {
+    jobs.into_iter()
+        .filter(
+            |job| match claim_reboot_job(config, &job.id, process_id, Utc::now()) {
+                Ok(true) => true,
+                Ok(false) => false,
+                Err(e) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(
+                                serde_json::json!({"job_id": job.id, "error": format!("{}", e)})
+                            ),
+                        "Reboot cron job: failed to claim in-flight lock"
+                    );
+                    false
+                }
+            },
+        )
+        .collect()
+}
+
+async fn process_reboot_jobs(
+    config: &Config,
+    jobs: Vec<CronJob>,
+    event_tx: &EventBroadcast,
+    execution_capability: Option<AgentExecutionCapability>,
+) {
+    if jobs.is_empty() {
+        return;
+    }
+    let execution_selection = execution_capability
+        .as_ref()
+        .map(AgentExecutionCapability::capture_selection);
+    let selection_config = execution_selection
+        .as_ref()
+        .map(|selection| selection.config_handle().read().clone());
+    let config = selection_config.as_ref().unwrap_or(config);
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_attrs(serde_json::json!({"count": jobs.len()})),
+        "Dispatching reboot cron jobs"
+    );
+    let jobs = claim_reboot_jobs(config, jobs, crate::control_plane::boot::process_identity());
+    process_due_jobs(
+        config,
+        jobs,
+        SCHEDULER_COMPONENT,
+        event_tx,
+        execution_selection,
+    )
+    .await;
 }
 
 /// Fetch **all** overdue jobs (ignoring `max_tasks`) and execute them.
@@ -1510,7 +1664,7 @@ fn is_high_frequency_agent_job(job: &CronJob) -> bool {
                 .map(|(a, b)| (b - a).num_minutes() < 5)
                 .unwrap_or(false)
         }
-        Schedule::At { .. } => false,
+        Schedule::At { .. } | Schedule::Reboot => false,
     }
 }
 
@@ -1846,6 +2000,52 @@ mod tests {
         );
         tokio::fs::create_dir_all(&config.data_dir).await.unwrap();
         config
+    }
+
+    fn spawn_test_scheduler(
+        config: &Config,
+        cancel: &CancellationToken,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        spawn_test_scheduler_for_generation(config, cancel, true)
+    }
+
+    fn spawn_test_scheduler_for_generation(
+        config: &Config,
+        cancel: &CancellationToken,
+        process_start_generation: bool,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        spawn_test_scheduler_with_gate(config, cancel, process_start_generation, None)
+    }
+
+    fn spawn_test_scheduler_with_gate(
+        config: &Config,
+        cancel: &CancellationToken,
+        process_start_generation: bool,
+        startup_gate: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        let config = config.clone();
+        let cancel = cancel.clone();
+        zeroclaw_spawn::spawn!(run_with_capability(
+            config,
+            None,
+            cancel,
+            None,
+            process_start_generation,
+            startup_gate
+        ))
+    }
+
+    async fn wait_for_run_count(config: &Config, job_id: &str, expected: usize) {
+        time::timeout(Duration::from_secs(5), async {
+            loop {
+                if cron::list_runs(config, job_id, 10).unwrap().len() >= expected {
+                    return;
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {expected} runs of {job_id}"));
     }
 
     fn test_security(config: &Config) -> SecurityPolicy {
@@ -4605,6 +4805,193 @@ mod tests {
         // all_overdue_jobs ignores the limit
         let overdue = cron::all_overdue_jobs(&config, far_future).unwrap();
         assert_eq!(overdue.len(), 3, "all_overdue_jobs must return all");
+    }
+
+    #[tokio::test]
+    async fn reboot_jobs_run_once_per_process_and_skip_config_reload() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config.scheduler.catch_up_on_startup = false;
+        cron::reset_reboot_startup_for_test(&config);
+        let initial = cron::add_shell_job_with_approval(
+            &config,
+            TEST_AGENT,
+            Some("initial-startup".into()),
+            Schedule::Reboot,
+            "echo initial",
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            cron::due_jobs(&config, Utc::now() + ChronoDuration::days(1))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            cron::all_overdue_jobs(&config, Utc::now() + ChronoDuration::days(1))
+                .unwrap()
+                .is_empty()
+        );
+
+        let cancel = CancellationToken::new();
+        let handle = spawn_test_scheduler(&config, &cancel);
+        wait_for_run_count(&config, &initial.id, 1).await;
+        cancel.cancel();
+        handle.await.unwrap().unwrap();
+        assert!(cron::get_job(&config, &initial.id).unwrap().enabled);
+
+        let added_on_reload = cron::add_shell_job_with_approval(
+            &config,
+            TEST_AGENT,
+            Some("added-on-reload".into()),
+            Schedule::Reboot,
+            "echo reload",
+            None,
+            true,
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let handle = spawn_test_scheduler(&config, &cancel);
+        time::sleep(Duration::from_millis(150)).await;
+        cancel.cancel();
+        handle.await.unwrap().unwrap();
+        assert_eq!(cron::list_runs(&config, &initial.id, 10).unwrap().len(), 1);
+        assert!(
+            cron::list_runs(&config, &added_on_reload.id, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        cron::reset_reboot_startup_for_test(&config);
+        let cancel = CancellationToken::new();
+        let handle = spawn_test_scheduler(&config, &cancel);
+        wait_for_run_count(&config, &initial.id, 2).await;
+        wait_for_run_count(&config, &added_on_reload.id, 1).await;
+        cancel.cancel();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reboot_jobs_do_not_dispatch_when_scheduler_starts_after_process_launch() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config.scheduler.catch_up_on_startup = false;
+        cron::reset_reboot_startup_for_test(&config);
+        let job = cron::add_shell_job_with_approval(
+            &config,
+            TEST_AGENT,
+            Some("reload-enabled".into()),
+            Schedule::Reboot,
+            "echo reload-enabled",
+            None,
+            true,
+        )
+        .unwrap();
+
+        let cancel = CancellationToken::new();
+        let handle = spawn_test_scheduler_for_generation(&config, &cancel, false);
+        time::sleep(Duration::from_millis(150)).await;
+        cancel.cancel();
+        handle.await.unwrap().unwrap();
+        assert!(
+            cron::list_runs(&config, &job.id, 10).unwrap().is_empty(),
+            "a scheduler enabled by reload must not dispatch process-startup jobs"
+        );
+
+        let cancel = CancellationToken::new();
+        let handle = spawn_test_scheduler(&config, &cancel);
+        time::sleep(Duration::from_millis(150)).await;
+        cancel.cancel();
+        handle.await.unwrap().unwrap();
+        assert!(
+            cron::list_runs(&config, &job.id, 10).unwrap().is_empty(),
+            "a later generation in the same process must not reopen the startup window"
+        );
+    }
+
+    #[tokio::test]
+    async fn reboot_jobs_wait_for_daemon_startup_gate() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config.scheduler.catch_up_on_startup = false;
+        cron::reset_reboot_startup_for_test(&config);
+        let job = cron::add_shell_job_with_approval(
+            &config,
+            TEST_AGENT,
+            Some("gate-test".into()),
+            Schedule::Reboot,
+            "echo gate-test",
+            None,
+            true,
+        )
+        .unwrap();
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let cancel = CancellationToken::new();
+        let handle = spawn_test_scheduler_with_gate(&config, &cancel, true, Some(gate_rx));
+
+        time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            cron::list_runs(&config, &job.id, 10).unwrap().is_empty(),
+            "reboot jobs must wait for daemon startup readiness"
+        );
+
+        gate_tx.send(true).unwrap();
+        wait_for_run_count(&config, &job.id, 1).await;
+        cancel.cancel();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn scheduler_restart_recovers_only_unfinished_reboot_claims() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        cron::reset_reboot_startup_for_test(&config);
+        assert!(cron::claim_initial_reboot_startup(&config, true));
+        let job = cron::add_shell_job_with_approval(
+            &config,
+            TEST_AGENT,
+            Some("interrupted-startup".into()),
+            Schedule::Reboot,
+            "echo recovered",
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            cron::claim_reboot_job(
+                &config,
+                &job.id,
+                crate::control_plane::boot::process_identity(),
+                Utc::now(),
+            )
+            .unwrap()
+        );
+
+        let cancel = CancellationToken::new();
+        let handle = spawn_test_scheduler(&config, &cancel);
+        wait_for_run_count(&config, &job.id, 1).await;
+        cancel.cancel();
+        handle.await.unwrap().unwrap();
+
+        let cancel = CancellationToken::new();
+        let handle = spawn_test_scheduler(&config, &cancel);
+        time::sleep(Duration::from_millis(150)).await;
+        cancel.cancel();
+        handle.await.unwrap().unwrap();
+        assert_eq!(cron::list_runs(&config, &job.id, 10).unwrap().len(), 1);
+
+        let manual_token =
+            cron::claim_job_for_agent_with_token(&config, &job.id, TEST_AGENT, Utc::now())
+                .unwrap()
+                .unwrap();
+        let cancel = CancellationToken::new();
+        let handle = spawn_test_scheduler(&config, &cancel);
+        time::sleep(Duration::from_millis(150)).await;
+        cancel.cancel();
+        handle.await.unwrap().unwrap();
+        assert_eq!(cron::list_runs(&config, &job.id, 10).unwrap().len(), 1);
+        assert!(cron::release_job_for_token(&config, &job.id, &manual_token).unwrap());
     }
 
     // scan_and_redact_output tests moved to zeroclaw-channels orchestrator

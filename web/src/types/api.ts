@@ -55,7 +55,8 @@ export interface CronDeliveryConfig {
 export type CronSchedule =
   | { kind: "cron"; expr: string; tz?: string | null }
   | { kind: "at"; at: string }
-  | { kind: "every"; every_ms: number };
+  | { kind: "every"; every_ms: number }
+  | { kind: "reboot" };
 
 export interface CronJob {
   id: string;

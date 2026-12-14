@@ -1082,10 +1082,10 @@ export default function Cron() {
                       {job.prompt ?? job.command}
                     </td>
                     <td className="px-4 py-2.5 font-mono text-xs text-center text-pc-text-muted">
-                      {scheduleTimezone(job) ?? t('cron.runtime_local_timezone')}
+                      {job.schedule.kind === 'reboot' ? '-' : (scheduleTimezone(job) ?? t('cron.runtime_local_timezone'))}
                     </td>
                     <td className="px-4 py-2.5 text-xs text-center text-pc-text-muted">
-                      {formatDate(job.next_run)}
+                      {job.schedule.kind === 'reboot' ? '@reboot' : formatDate(job.next_run)}
                     </td>
                     <td className="px-4 py-2.5 text-center">
                       <div className="flex items-center gap-1.5 justify-center">
